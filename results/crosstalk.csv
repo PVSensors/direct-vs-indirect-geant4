@@ -1,0 +1,4 @@
+detector,hit_pixel,ring1,ring2,ring3,mean_signal_per_xray,events_with_signal
+csi_septa,0.7267,0.2012,0.0449,0.0160,32.8475,0.708
+czt,0.7955,0.1915,0.0106,0.0016,1.15165,0.954
+csi_bulk,0.0597,0.2590,0.2514,0.1769,77.0098,0.872

@@ -1,0 +1,10 @@
+detector csi_septa
+mode psf
+energy_keV 60
+yield_scale 0.05
+events 40000
+events_with_signal 28307
+events_multi_pixel 27103
+pitch_mm 0.2
+mean_signal_per_xray 32.8475
+fraction_in_hit_pixel 0.726283

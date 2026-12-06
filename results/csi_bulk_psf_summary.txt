@@ -1,0 +1,10 @@
+detector csi_bulk
+mode psf
+energy_keV 60
+yield_scale 0.05
+events 40000
+events_with_signal 34883
+events_multi_pixel 34871
+pitch_mm 0.2
+mean_signal_per_xray 77.0098
+fraction_in_hit_pixel 0.0423962

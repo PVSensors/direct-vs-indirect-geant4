@@ -1,0 +1,9 @@
+detector csi_bulk
+mode bars
+energy_keV 60
+yield_scale 0.05
+events 1843200
+events_with_signal 1433902
+events_multi_pixel 1433538
+pitch_mm 0.2
+xrays_per_pixel 600

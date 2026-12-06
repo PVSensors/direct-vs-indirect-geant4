@@ -1,0 +1,5 @@
+numpy>=1.24
+matplotlib>=3.7
+# only for tools/make_tables.py (the tables are already in data/):
+# spekpy>=2.0
+# xraylib>=4.1
