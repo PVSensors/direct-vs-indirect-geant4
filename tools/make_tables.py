@@ -23,3 +23,12 @@ cols["air_muen"] = np.array([sum(w * xl.CS_Energy(z, e) for z, w in zip(air["Ele
 np.savetxt(os.path.join(here, "mu_tables.csv"), np.c_[E, *cols.values()], delimiter=",",
            header="keV," + ",".join(cols), comments="", fmt="%.6g")
 print("mean energy", np.sum(E * fl), "keV; iodine mu/rho at 30/34 keV", np.interp([30, 34], E, cols["iodine"]))
+
+# 120 kVp spectrum of Bhattarai et al. (Med Phys 2025): W anode 8 deg, 4 mm Al -> data/spectrum_120kVp.csv
+E2 = np.arange(10, 121, 1.0)
+s2 = spekpy.Spek(kvp=120, th=8); s2.filter("Al", 4.0)
+k2, phi2 = s2.get_spectrum(edges=False)
+f2 = np.interp(E2, k2, phi2, left=0, right=0); f2[E2 > 120] = 0; f2 /= f2.sum()
+np.savetxt(os.path.join(here, "spectrum_120kVp.csv"), np.c_[E2, f2], delimiter=",",
+           header=f"keV,fraction  # SpekPy 120 kVp, W anode 8 deg, 4 mm Al (Bhattarai et al. 2025); mean {np.sum(E2*f2):.1f} keV",
+           comments="")

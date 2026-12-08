@@ -3,8 +3,8 @@ mode psf
 energy_keV 60
 yield_scale 0.05
 events 40000
-events_with_signal 38174
-events_multi_pixel 7892
+events_with_signal 38201
+events_multi_pixel 9062
 pitch_mm 0.2
-mean_signal_per_xray 1.15165
-fraction_in_hit_pixel 0.795467
+mean_signal_per_xray 1.18158
+fraction_in_hit_pixel 0.771661

@@ -1,20 +1,26 @@
 // direct-vs-indirect-geant4 : indirect (CsI:Tl + photodiodes) vs direct (CdZnTe) pixel detectors
 // PV Sensors, Dec 2026 – MIT licence (see LICENSE)
 //
-// Usage:  dvi_sim <csi_septa|csi_bulk|czt> <psf|bars|lib> <N> <out_prefix> [threads=8] [seed=1] [keV=60] [yield_scale=0.05]
+// Usage:  dvi_sim <csi_septa|csi_bulk|czt|cdte> <psf|bars|lib|dep> <N> <out_prefix> [threads=8] [seed=1] [keV=60] [yield_scale=0.05]
 //   psf  : N pencil-beam X-rays, uniformly spread over the central pixel  -> <out>_lsf.csv, <out>_psf2d.csv
 //   bars : N X-rays per pixel, parallel beam through a tungsten bar pattern -> <out>_image.csv
 //   lib  : N X-rays, uniformly spread over the central pixel; the raw response of every X-ray is stored
 //          -> <out>_lib.f32 (float32 records: beam x, beam y [mm, from the pixel centre], 7 x 7 pixel signals
 //          [row-major, dy = -3..3, dx = -3..3], signal outside the 7 x 7 window). Raw = detected optical
 //          photons (CsI) or collected charge in keV before noise and threshold (CZT). Used by analysis/engine.py
+//   dep  : (czt / cdte only) N X-rays at one point; every energy deposit is kept and grouped into
+//          interaction sites (photo-electron or Compton-electron tracks, re-absorbed fluorescence X-rays).
+//          -> <out>_sites.f32 (float32 records: event, x, y [mm, from the beam], drift length to the anodes
+//          [mm], energy [keV], initial charge-cloud radius r95 [um]). analysis/charge_model.py turns the sites
+//          into pixel signals with any pitch, bias, temperature, noise and thresholds (Bhattarai et al. 2025).
 //   always: <out>_summary.txt
+// Environment: DVI_SEMI_MM = semiconductor thickness in mm (default 1.0)
 //
 // Detector stack (beam enters at z = 0, along +z), same structure as in the article:
 //   csi_septa : Teflon top reflector 50 um | CsI:Tl 0.6 mm, one cell per pixel, 20 um reflective septa |
 //               optical coupling 20 um (n = 1.5) | Si photodiode array (detection efficiency 0.8)
 //   csi_bulk  : the same without septa (one continuous CsI:Tl layer)
-//   czt       : Cd0.9Zn0.1Te 1.0 mm, pixel anodes at the back; electrons drift to the anodes with
+//   czt       : Cd0.9Zn0.1Te 1.0 mm (cdte: CdTe), pixel anodes at the back; electrons drift to the anodes with
 //               thermal diffusion (sigma = sqrt(2 kT d / (q E)), E = 1000 V/cm); a pixel counts an X-ray
 //               when its charge is above 20 keV (electronic noise 1 keV rms)
 // Pixels: 96 x 32, pitch 0.2 mm.  Scintillation photons are tracked one by one (G4OpticalPhysics).
@@ -49,9 +55,13 @@
 #include "G4VUserDetectorConstruction.hh"
 #include "G4VUserPrimaryGeneratorAction.hh"
 #include "G4AutoLock.hh"
+#include "G4StepLimiterPhysics.hh"
+#include "G4UserLimits.hh"
 #include "Randomize.hh"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -61,7 +71,7 @@
 namespace {
 
 // ------------------------------------------------------------------ configuration
-enum class Det { CsISepta, CsIBulk, CZT };
+enum class Det { CsISepta, CsIBulk, CZT, CdTe };
 struct Config {
   Det det = Det::CsISepta;
   std::string mode = "psf", out = "out";
@@ -70,6 +80,7 @@ struct Config {
   long seed = 1;
   double keV = 60.0;
   double yieldScale = 0.05;
+  double semiMM = 1.0;                   // semiconductor thickness (DVI_SEMI_MM)
 } cfg;
 
 constexpr int NX = 96, NY = 32;
@@ -79,7 +90,7 @@ const double tRefl = 0.050 * mm, tCsI = 0.600 * mm, tPD = 0.100 * mm;
 // optical coupling (glue) between scintillator and photodiodes: light spreading sideways in this layer is the
 // main source of crosstalk in the pixelated (septa) design - try 0.010-0.050 mm
 const double tCoup = 0.020 * mm;
-const double tCZT = 1.000 * mm;
+#define tCZT (cfg.semiMM * mm)
 const double fieldVcm = 1000.0;          // CZT bias field, V/cm
 const double kT_q = 0.02585;             // V at 300 K
 const double cztThreshold = 20.0;        // keV
@@ -93,7 +104,7 @@ const int PSF_R = 7;
 const int LIB_R = 3;                     // library window: (2*3+1)^2 = 49 pixels
 const int LIB_REC = 2 + (2 * LIB_R + 1) * (2 * LIB_R + 1) + 1;
 
-bool IsCsI() { return cfg.det != Det::CZT; }
+bool IsCsI() { return cfg.det == Det::CsISepta || cfg.det == Det::CsIBulk; }
 double PixCenterX(int ix) { return -halfX + (ix + 0.5) * pitch; }
 double PixCenterY(int iy) { return -halfY + (iy + 0.5) * pitch; }
 int PixX(double x) { return int(std::floor((x + halfX) / pitch)); }
@@ -108,6 +119,8 @@ std::vector<double> gPsf((2 * PSF_R + 1) * (2 * PSF_R + 1), 0.0);
 long gEvents = 0, gEventsWithSignal = 0, gMultiPixel = 0;
 double gSignalTotal = 0.0, gSignalCentral = 0.0;
 std::vector<float> gLib;                 // lib mode: one record of LIB_REC floats per X-ray
+std::vector<float> gSites;               // dep mode: 6 floats per interaction site
+long gSitesN = 0; double gEdepTotal = 0.0;
 
 // bar pattern: groups of 3 tungsten bars (line pairs per mm, bar width = 1/(2f))
 const std::vector<double> kLpmm = {0.625, 1.0, 1.25, 1.667, 2.0, 2.5};
@@ -139,11 +152,19 @@ class Detector : public G4VUserDetectorConstruction {
     }
 
     if (!IsCsI()) {
-      auto czt = new G4Material("Cd0.9Zn0.1Te", 5.78 * g / cm3, 3);
-      czt->AddElement(nist->FindOrBuildElement("Cd"), 9);
-      czt->AddElement(nist->FindOrBuildElement("Zn"), 1);
-      czt->AddElement(nist->FindOrBuildElement("Te"), 10);
+      G4Material* czt;
+      if (cfg.det == Det::CdTe) {
+        czt = new G4Material("CdTe", 5.85 * g / cm3, 2);
+        czt->AddElement(nist->FindOrBuildElement("Cd"), 1);
+        czt->AddElement(nist->FindOrBuildElement("Te"), 1);
+      } else {
+        czt = new G4Material("Cd0.9Zn0.1Te", 5.78 * g / cm3, 3);
+        czt->AddElement(nist->FindOrBuildElement("Cd"), 9);
+        czt->AddElement(nist->FindOrBuildElement("Zn"), 1);
+        czt->AddElement(nist->FindOrBuildElement("Te"), 10);
+      }
       auto lv = new G4LogicalVolume(new G4Box("CZT", halfX, halfY, tCZT / 2), czt, "CZT");
+      if (cfg.mode == "dep") lv->SetUserLimits(new G4UserLimits(1.0 * um));   // fine sampling of electron tracks
       new G4PVPlacement(nullptr, {0, 0, tCZT / 2}, lv, "CZT", world, false, 0, true);
       return worldPV;
     }
@@ -252,6 +273,7 @@ class Physics : public G4VModularPhysicsList {
       op->SetScintTrackSecondariesFirst(true);
       op->SetScintTrackInfo(false);
     }
+    if (cfg.mode == "dep") RegisterPhysics(new G4StepLimiterPhysics());
     G4EmParameters::Instance()->SetFluo(true);      // K-fluorescence (escape and re-absorption)
     G4EmParameters::Instance()->SetAuger(false);
     SetDefaultCutValue(5 * um);
@@ -262,6 +284,7 @@ class Physics : public G4VModularPhysicsList {
 // ------------------------------------------------------------------ per-thread event data
 struct EventData {
   std::map<int, double> sig;   // pixel -> detected optical photons (CsI) or collected charge in keV (CZT)
+  std::vector<G4ThreeVector> depPos; std::vector<double> depE;   // dep mode: every energy deposit
   double beamX = 0, beamY = 0;  // beam position relative to the centre of pixel (IX0, IY0)
 };
 G4ThreadLocal EventData* tEvent = nullptr;
@@ -275,7 +298,9 @@ class Beam : public G4VUserPrimaryGeneratorAction {
   }
   void GeneratePrimaries(G4Event* ev) override {
     double x, y;
-    if (cfg.mode == "psf" || cfg.mode == "lib") {
+    if (cfg.mode == "dep") {
+      x = 0; y = 0;
+    } else if (cfg.mode == "psf" || cfg.mode == "lib") {
       x = PixCenterX(IX0) + (G4UniformRand() - 0.5) * pitch;
       y = PixCenterY(IY0) + (G4UniformRand() - 0.5) * pitch;
     } else {
@@ -293,8 +318,52 @@ class Beam : public G4VUserPrimaryGeneratorAction {
 
 class EventAction : public G4UserEventAction {
  public:
-  void BeginOfEventAction(const G4Event*) override { tEvent->sig.clear(); }
-  void EndOfEventAction(const G4Event*) override {
+  // group the deposits of one X-ray into interaction sites: deposits closer than LINK are connected
+  // (one electron track); a re-absorbed fluorescence or Compton-scattered X-ray starts a new site
+  void Sites(int eventID) {
+    const double LINK = 10.0 * um;
+    auto& P = tEvent->depPos; auto& E = tEvent->depE;
+    int n = int(P.size());
+    std::vector<int> lab(n, -1);
+    int nl = 0;
+    for (int i = 0; i < n; ++i) {
+      if (lab[i] >= 0) continue;
+      std::vector<int> stack = {i}; lab[i] = nl;
+      while (!stack.empty()) {
+        int a = stack.back(); stack.pop_back();
+        for (int b = 0; b < n; ++b)
+          if (lab[b] < 0 && (P[a] - P[b]).mag() < LINK) { lab[b] = nl; stack.push_back(b); }
+      }
+      ++nl;
+    }
+    std::vector<float> rec;
+    double etot = 0;
+    for (int c = 0; c < nl; ++c) {
+      double e = 0; G4ThreeVector m;
+      for (int i = 0; i < n; ++i) if (lab[i] == c) { e += E[i]; m += E[i] * P[i]; }
+      if (e <= 0) continue;
+      m /= e;
+      std::vector<std::pair<double, double>> rd;       // (distance from the centroid, energy)
+      for (int i = 0; i < n; ++i) if (lab[i] == c) rd.push_back({(P[i] - m).mag(), E[i]});
+      std::sort(rd.begin(), rd.end());
+      double acc = 0, r95 = 0;
+      for (auto& [r, w] : rd) { acc += w; r95 = r; if (acc >= 0.95 * e) break; }
+      float f[6] = {float(eventID), float(m.x() / mm), float(m.y() / mm), float(std::max(0.0, tCZT - m.z()) / mm),
+                    float(e / keV), float(r95 / um)};
+      rec.insert(rec.end(), f, f + 6);
+      etot += e;
+    }
+    G4AutoLock lock(&accMutex);
+    ++gEvents;
+    if (etot > 0) ++gEventsWithSignal;
+    gEdepTotal += etot / keV;
+    gSitesN += long(rec.size() / 6);
+    gSites.insert(gSites.end(), rec.begin(), rec.end());
+  }
+
+  void BeginOfEventAction(const G4Event*) override { tEvent->sig.clear(); tEvent->depPos.clear(); tEvent->depE.clear(); }
+  void EndOfEventAction(const G4Event* ev) override {
+    if (cfg.mode == "dep") { Sites(ev->GetEventID()); return; }
     if (cfg.mode == "lib") {             // raw response, no noise / threshold
       std::vector<float> rec(LIB_REC, 0.f);
       rec[0] = float(tEvent->beamX / mm);
@@ -372,7 +441,12 @@ class Stepping : public G4UserSteppingAction {
     double edep = step->GetTotalEnergyDeposit();
     if (edep <= 0) return;
     if (step->GetPreStepPoint()->GetTouchable()->GetVolume()->GetName() != "CZT") return;
-    G4ThreeVector p = 0.5 * (step->GetPreStepPoint()->GetPosition() + step->GetPostStepPoint()->GetPosition());
+    // electrons lose energy along the step (use its middle); a photon deposits its local (binding) energy
+    // where it interacts - the end of the step
+    G4ThreeVector p = track->GetDefinition()->GetPDGCharge() != 0
+        ? 0.5 * (step->GetPreStepPoint()->GetPosition() + step->GetPostStepPoint()->GetPosition())
+        : step->GetPostStepPoint()->GetPosition();
+    if (cfg.mode == "dep") { tEvent->depPos.push_back(p); tEvent->depE.push_back(edep); return; }
     double d_cm = std::max(0.0, (tCZT - p.z()) / cm);                 // electron drift length to the anodes
     double sigma = std::sqrt(2.0 * kT_q * d_cm / fieldVcm) * cm;      // thermal diffusion
     sigma = std::max(sigma, 0.5 * um);
@@ -404,11 +478,16 @@ class Actions : public G4VUserActionInitialization {
 
 void WriteOutputs() {
   std::ofstream s(cfg.out + "_summary.txt");
-  const char* names[] = {"csi_septa", "csi_bulk", "czt"};
+  const char* names[] = {"csi_septa", "csi_bulk", "czt", "cdte"};
   s << "detector " << names[int(cfg.det)] << "\nmode " << cfg.mode << "\nenergy_keV " << cfg.keV
     << "\nyield_scale " << cfg.yieldScale << "\nevents " << gEvents << "\nevents_with_signal " << gEventsWithSignal
     << "\nevents_multi_pixel " << gMultiPixel << "\npitch_mm " << pitch / mm << "\n";
-  if (cfg.mode == "lib") {
+  if (cfg.mode == "dep") {
+    s << "thickness_mm " << cfg.semiMM << "\nsites " << gSitesN << "\nmean_edep_keV_per_xray "
+      << gEdepTotal / std::max(1L, gEvents) << "\nsite_record_floats 6 (event, x_mm, y_mm, drift_mm, keV, r95_um)\n";
+    std::ofstream f(cfg.out + "_sites.f32", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(gSites.data()), std::streamsize(gSites.size() * sizeof(float)));
+  } else if (cfg.mode == "lib") {
     s << "mean_raw_signal_per_xray " << gSignalTotal / std::max(1L, gEvents) << "\nlib_record_floats " << LIB_REC
       << "\nlib_window " << 2 * LIB_R + 1 << "\nsignal_unit " << (IsCsI() ? "optical_photons" : "keV") << "\n";
     std::ofstream f(cfg.out + "_lib.f32", std::ios::binary);
@@ -436,12 +515,14 @@ void WriteOutputs() {
 
 int main(int argc, char** argv) {
   if (argc < 5) {
-    std::cerr << "Usage: dvi_sim <csi_septa|csi_bulk|czt> <psf|bars|lib> <N> <out_prefix> [threads=8] [seed=1] [keV=60] [yield_scale=0.05]\n";
+    std::cerr << "Usage: dvi_sim <csi_septa|csi_bulk|czt|cdte> <psf|bars|lib|dep> <N> <out_prefix> [threads=8] [seed=1] [keV=60] [yield_scale=0.05]\n";
     return 1;
   }
   std::string d = argv[1];
-  cfg.det = d == "czt" ? Det::CZT : d == "csi_bulk" ? Det::CsIBulk : Det::CsISepta;
+  cfg.det = d == "czt" ? Det::CZT : d == "cdte" ? Det::CdTe : d == "csi_bulk" ? Det::CsIBulk : Det::CsISepta;
+  if (const char* t = std::getenv("DVI_SEMI_MM")) cfg.semiMM = std::stod(t);
   cfg.mode = argv[2];
+  if (cfg.mode == "dep" && IsCsI()) { std::cerr << "dep mode is for czt / cdte only\n"; return 1; }
   cfg.n = std::stol(argv[3]);
   cfg.out = argv[4];
   if (argc > 5) cfg.threads = std::stoi(argv[5]);
